@@ -12,7 +12,12 @@
 
 set -euo pipefail
 
-zig_bin=$(command -v zig) || { echo "zls: zig not found in PATH" >&2; exit 127; }
+zig_bin=$(command -v zig || true)
+if [[ -z "$zig_bin" ]]; then
+  # GUI-launched editors often have a PATH without ~/.zvm/bin.
+  zig_bin="${ZVM_PATH:-$HOME/.zvm}/bin/zig"
+fi
+[[ -x "$zig_bin" ]] || { echo "zls: zig not found in PATH or ~/.zvm/bin" >&2; exit 127; }
 zig_ver=$("$zig_bin" version)
 zvm_dir=$(dirname "$(readlink -f "$zig_bin")")
 native="$zvm_dir/zls"
