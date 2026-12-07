@@ -1,0 +1,3 @@
+# Zig versions where zls should be built from source (one per line, "*" = all).
+# Used by ~/.local/bin/zls. zvm own zls is still preferred when it matches.
+0.17.1
