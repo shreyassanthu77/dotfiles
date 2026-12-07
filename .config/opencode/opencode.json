@@ -5,5 +5,22 @@
   "permission": {
     "external_directory": "allow"
   },
-  "agent": {}
+  "providers": {
+  },
+  "mcp": {
+    "servers": {
+      "browse": {
+        "type": "local",
+        "command": [
+          "/home/shreyas/.local/bin/browse",
+          "mcp"
+        ],
+        "cwd": "/home/shreyas",
+        "pool": true,
+        "environment": {
+          "OPENCODE_BROWSER_RUNTIME": "auto-update"
+        }
+      }
+    }
+  }
 }
