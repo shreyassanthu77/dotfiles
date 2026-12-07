@@ -1,0 +1,392 @@
+#!/bin/bash
+set -euo pipefail
+
+ADB="${ADB:-adb}"
+VIDEO_DEV="/dev/video10"
+CAMERA_ID="${CAMERA_ID:-0}"
+CAMERA_SIZE="${CAMERA_SIZE:-1920x1080}"
+CAMERA_FPS="${CAMERA_FPS:-30}"
+
+MAX_RETRIES=5          # retries per outage
+HEALTH_SECONDS=3       # stream must survive this long to count as back
+ADB_GRACE=2            # wait this long for adb to come back
+RETRY_DELAY=1          # pause between retries
+FLAP_WINDOW=20         # recovery counter window
+FLAP_LIMIT=5           # recoveries allowed inside the window
+RESTORE_TTL=$((6 * 3600))  # restore pending state if the phone returns within 6h
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/phone-cam"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}/phone-cam"
+PID_FILE="$RUNTIME_DIR/pid"
+PENDING_FILE=""
+SERIAL=""
+SAFE_SERIAL=""
+
+say() { printf 'phone-cam: %s\n' "$*"; }
+die() { printf 'phone-cam: %s\n' "$*" >&2; exit 1; }
+
+adb_state() {
+    timeout 3 "$ADB" get-state 2>/dev/null | tr -d '\r' || true
+}
+
+device_ready() {
+    [ "$(adb_state)" = "device" ]
+}
+
+ensure_device() {
+    if device_ready; then
+        return 0
+    fi
+    say "adb disconnected; waiting ${ADB_GRACE}s"
+    sleep "$ADB_GRACE"
+    device_ready
+}
+
+is_running() {
+    [ -r "/proc/$1/stat" ] || return 1
+    awk '{ exit ($3 == "Z") }' "/proc/$1/stat" 2>/dev/null
+}
+
+get_setting() {
+    "$ADB" shell settings get "$1" "$2" 2>/dev/null | tr -d '\r'
+}
+
+set_setting() {
+    local ns="$1" key="$2" value="$3"
+    if [ -z "$value" ] || [ "$value" = "null" ]; then
+        "$ADB" shell settings delete "$ns" "$key" >/dev/null 2>&1
+    else
+        "$ADB" shell settings put "$ns" "$key" "$value" >/dev/null 2>&1
+    fi
+}
+
+load_pending() {
+    P_SMART_STAY=""
+    P_STAY_ON=""
+    P_SAVED_AT=""
+    local key value
+
+    while IFS='=' read -r key value; do
+        case "$key" in
+            smart_stay) P_SMART_STAY="$value" ;;
+            stay_on) P_STAY_ON="$value" ;;
+            saved_at) P_SAVED_AT="$value" ;;
+        esac
+    done < "$PENDING_FILE"
+
+    case "$P_SAVED_AT" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+
+    [ -n "$P_SMART_STAY" ] && [ -n "$P_STAY_ON" ]
+}
+
+write_pending() {
+    local tmp="$PENDING_FILE.tmp.$$"
+    {
+        printf 'smart_stay=%s\n' "$SMART_STAY"
+        printf 'stay_on=%s\n' "$STAY_ON"
+        printf 'saved_at=%s\n' "$(date +%s)"
+        printf 'serial=%s\n' "$SERIAL"
+    } > "$tmp"
+    mv -f "$tmp" "$PENDING_FILE"
+    sync "$PENDING_FILE" 2>/dev/null || true
+}
+
+recover_pending() {
+    [ -f "$PENDING_FILE" ] || return 0
+
+    if ! load_pending; then
+        say "unreadable pending state; discarding"
+        rm -f "$PENDING_FILE"
+        return 0
+    fi
+
+    local now age
+    now=$(date +%s)
+    age=$((now - P_SAVED_AT))
+    if (( age < 0 )); then
+        age=0
+    fi
+
+    if (( age > RESTORE_TTL )); then
+        say "pending state is $((age / 3600))h old; discarding"
+        rm -f "$PENDING_FILE"
+        return 0
+    fi
+
+    say "restoring settings saved ${age}s ago"
+    if set_setting system intelligent_sleep_mode "$P_SMART_STAY" &&
+        set_setting global stay_on_while_plugged_in "$P_STAY_ON"; then
+        rm -f "$PENDING_FILE"
+        say "restored"
+        return 0
+    fi
+
+    say "could not restore pending settings"
+    return 1
+}
+
+select_device() {
+    local -a devices=()
+    local choice
+
+    SERIAL=""
+    SAFE_SERIAL=""
+    PENDING_FILE=""
+
+    mapfile -t devices < <(timeout 5 "$ADB" devices -l 2>/dev/null | awk '
+        NR > 1 && $2 == "device" {
+            model = "unknown"
+            for (i = 3; i <= NF; i++)
+                if ($i ~ /^model:/) {
+                    sub(/^model:/, "", $i)
+                    model = $i
+                }
+            print $1 "\t" model
+        }')
+
+    if (( ${#devices[@]} == 0 )); then
+        return 1
+    fi
+
+    if (( ${#devices[@]} == 1 )); then
+        choice="${devices[0]}"
+    else
+        command -v rofi >/dev/null 2>&1 || die "multiple devices connected and rofi is not installed"
+        choice="$(printf '%s\n' "${devices[@]}" | rofi -dmenu -i -p 'Phone camera')" || true
+        [ -n "$choice" ] || return 2
+    fi
+
+    SERIAL="$(printf '%s' "$choice" | awk '{print $1}')"
+    [ -n "$SERIAL" ] || return 1
+
+    export ANDROID_SERIAL="$SERIAL"
+    [ "$(timeout 3 "$ADB" get-state 2>/dev/null)" = "device" ] || return 1
+
+    SAFE_SERIAL="${SERIAL//[^A-Za-z0-9._-]/_}"
+    PENDING_FILE="$STATE_DIR/pending-${SAFE_SERIAL}"
+    return 0
+}
+
+toggle() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+            grep -aq 'phone-cam' "/proc/$pid/cmdline" 2>/dev/null; then
+            kill -INT "$pid" 2>/dev/null || true
+            exit 0
+        fi
+        rm -f "$PID_FILE"
+    fi
+
+    exec "$0" --wait
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+
+    pkill -TERM -P "$$" 2>/dev/null || true
+
+    if [ -n "${SCRCPY_PID:-}" ]; then
+        kill "$SCRCPY_PID" 2>/dev/null || true
+        wait "$SCRCPY_PID" 2>/dev/null || true
+    fi
+
+    if [ -n "${SMART_STAY:-}" ] && [ -n "${STAY_ON:-}" ] && [ -n "${PENDING_FILE:-}" ]; then
+        if device_ready &&
+            set_setting system intelligent_sleep_mode "$SMART_STAY" &&
+            set_setting global stay_on_while_plugged_in "$STAY_ON"; then
+            rm -f "$PENDING_FILE"
+        else
+            write_pending 2>/dev/null || true
+            say "device gone or restore failed; will restore on next run"
+        fi
+    fi
+
+    rm -f "$PID_FILE"
+    say "stopped"
+    exit "$status"
+}
+
+if ! command -v "$ADB" >/dev/null 2>&1; then
+    if [ -x "$HOME/Android/Sdk/platform-tools/adb" ]; then
+        ADB="$HOME/Android/Sdk/platform-tools/adb"
+    else
+        die "adb not found"
+    fi
+fi
+
+mkdir -p "$STATE_DIR" "$RUNTIME_DIR"
+chmod 700 "$STATE_DIR" "$RUNTIME_DIR" 2>/dev/null || true
+
+MODE=run
+case "${1:-}" in
+    --restore) MODE=restore ;;
+    --wait) MODE=wait ;;
+    --toggle) MODE=toggle ;;
+    "") ;;
+    *) die "usage: phone-cam [--wait|--toggle|--restore]" ;;
+esac
+
+if [ "$MODE" = toggle ]; then
+    toggle
+    exit 0
+fi
+
+command -v flock >/dev/null 2>&1 || die "flock not found"
+exec 9>"$STATE_DIR/lock"
+flock -n 9 || die "another phone-cam is running"
+
+if [ "$MODE" = restore ]; then
+    rc=0
+    select_device || rc=$?
+    case "$rc" in
+        0) ;;
+        2) say "selection cancelled"; exit 0 ;;
+        *) die "no adb device (enable USB debugging and authorize)" ;;
+    esac
+
+    if [ -f "$PENDING_FILE" ]; then
+        recover_pending || die "could not restore pending settings"
+    else
+        say "no pending restore for $SERIAL"
+    fi
+    exit 0
+fi
+
+echo "$$" > "$PID_FILE"
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+if [ "$MODE" = wait ]; then
+    say "waiting for an authorized adb device (toggle again to cancel)"
+    while :; do
+        if select_device; then
+            break
+        else
+            rc=$?
+            if [ "$rc" -eq 2 ]; then
+                say "selection cancelled"
+                exit 0
+            fi
+        fi
+        sleep 1
+    done
+else
+    rc=0
+    select_device || rc=$?
+    case "$rc" in
+        0) ;;
+        2) say "selection cancelled"; exit 0 ;;
+        *) die "no adb device (enable USB debugging and authorize)" ;;
+    esac
+fi
+
+recover_pending || die "pending restore failed; not starting"
+
+command -v scrcpy >/dev/null 2>&1 || die "scrcpy not installed"
+
+if ! grep -q '^v4l2loopback ' /proc/modules; then
+    say "loading v4l2loopback (sudo)"
+    sudo modprobe v4l2loopback exclusive_caps=1 card_label="PhoneCam" video_nr=10
+fi
+[ -e "$VIDEO_DEV" ] || die "$VIDEO_DEV missing (loaded with a different video_nr?)"
+
+if pgrep -x scrcpy -a 2>/dev/null | awk -v dev="--v4l2-sink=${VIDEO_DEV}" 'index($0, dev) { found = 1 } END { exit !found }'; then
+    die "already streaming to $VIDEO_DEV"
+fi
+
+SMART_STAY="$(get_setting system intelligent_sleep_mode)"
+STAY_ON="$(get_setting global stay_on_while_plugged_in)"
+write_pending || die "could not save pending state"
+
+apply_session_settings() {
+    "$ADB" shell settings put system intelligent_sleep_mode 0 &&
+        "$ADB" shell settings put global stay_on_while_plugged_in 7 &&
+        { "$ADB" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true; }
+}
+
+start_scrcpy() {
+    scrcpy \
+        --serial="$SERIAL" \
+        --video-source=camera \
+        --camera-id="$CAMERA_ID" \
+        --camera-size="$CAMERA_SIZE" \
+        --camera-fps="$CAMERA_FPS" \
+        --v4l2-sink="$VIDEO_DEV" \
+        --no-window \
+        --no-audio 9>&- &
+    SCRCPY_PID=$!
+}
+
+RETRY_COUNT=0
+RECOVERY_COUNT=0
+RECOVERY_WINDOW_START=$SECONDS
+IS_RETRY=0
+
+record_recovery() {
+    if (( SECONDS - RECOVERY_WINDOW_START >= FLAP_WINDOW )); then
+        RECOVERY_COUNT=0
+        RECOVERY_WINDOW_START=$SECONDS
+    fi
+
+    RECOVERY_COUNT=$((RECOVERY_COUNT + 1))
+    say "recovered ${RECOVERY_COUNT}/${FLAP_LIMIT} times in this ${FLAP_WINDOW}s window"
+
+    if (( RECOVERY_COUNT >= FLAP_LIMIT )); then
+        say "${FLAP_LIMIT} recoveries within ${FLAP_WINDOW}s; giving up"
+        exit 1
+    fi
+}
+
+say "streaming camera ${CAMERA_ID} (${CAMERA_SIZE}@${CAMERA_FPS}) to ${VIDEO_DEV}"
+say "toggle again to stop"
+
+while :; do
+    if ! ensure_device; then
+        say "device unreachable; giving up"
+        exit 1
+    fi
+
+    if (( IS_RETRY )); then
+        if (( RETRY_COUNT >= MAX_RETRIES )); then
+            say "${MAX_RETRIES} retries failed; giving up"
+            exit 1
+        fi
+        RETRY_COUNT=$((RETRY_COUNT + 1))
+        say "retry ${RETRY_COUNT}/${MAX_RETRIES}"
+    fi
+
+    if ! apply_session_settings; then
+        say "lost adb while applying settings; giving up"
+        exit 1
+    fi
+
+    start_scrcpy
+
+    checks=$((HEALTH_SECONDS * 5))
+    for ((i = 0; i < checks; i++)); do
+        if ! is_running "$SCRCPY_PID"; then
+            break
+        fi
+        sleep 0.2
+    done
+
+    if is_running "$SCRCPY_PID"; then
+        if (( IS_RETRY )); then
+            say "stream recovered"
+            record_recovery
+        fi
+        RETRY_COUNT=0
+        wait "$SCRCPY_PID" 2>/dev/null || true
+    else
+        wait "$SCRCPY_PID" 2>/dev/null || true
+    fi
+
+    say "stream lost"
+    IS_RETRY=1
+    sleep "$RETRY_DELAY"
+done

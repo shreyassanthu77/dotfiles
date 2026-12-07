@@ -41,6 +41,10 @@ return function(apps)
     hl.bind("Print", hl.dsp.exec_cmd(screenshot))
     bind("CTRL + S", hl.dsp.exec_cmd(screenshot))
 
+    -- Phone camera. The script waits for an authorized adb device and uses
+    -- rofi to pick between multiple devices; pressing again stops it.
+    bind("P", hl.dsp.exec_cmd("phone-cam --toggle"))
+
     -- Focus and swap windows with the Vim navigation keys.
     for key, direction in pairs({ h = "left", l = "right", k = "up", j = "down" }) do
         bind(key, hl.dsp.focus({ direction = direction }))
