@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# zls dispatcher.
+#
+# Prefers the zls that zvm installed next to the active Zig compiler. For Zig
+# versions listed in ~/.config/zls/source-build (one version per line, or "*")
+# that zvm has no exact-match zls for, it builds zls from source once and
+# caches the binary per Zig version. When zvm later ships an exact-match zls,
+# this wrapper steps aside automatically.
+#
+# Read-only with respect to ~/.zvm: zvm keeps managing Zig and all other zls
+# installs as usual.
+
+set -euo pipefail
+
+zig_bin=$(command -v zig) || { echo "zls: zig not found in PATH" >&2; exit 127; }
+zig_ver=$("$zig_bin" version)
+zvm_dir=$(dirname "$(readlink -f "$zig_bin")")
+native="$zvm_dir/zls"
+
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/zls-source"
+built="$cache_root/$zig_ver/bin/zls"
+src_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/zls/source-build"
+
+# 1. zvm has a zls for this exact Zig version: use it and stay out of the way.
+if [[ -x "$native" ]]; then
+  native_ver=$("$native" --version 2>/dev/null || true)
+  if [[ "$native_ver" == "$zig_ver" ]]; then
+    exec "$native" "$@"
+  fi
+fi
+
+# 2. Only take over for Zig versions we opted into.
+want=0
+if [[ -f "$src_cfg" ]]; then
+  while read -r v; do
+    [[ -z "$v" || "$v" == \#* ]] && continue
+    if [[ "$v" == "$zig_ver" || "$v" == "*" ]]; then
+      want=1
+      break
+    fi
+  done < "$src_cfg"
+fi
+
+if (( ! want )); then
+  if [[ -x "$native" ]]; then
+    exec "$native" "$@"
+  fi
+  echo "zls: no zls available for Zig $zig_ver (add it to $src_cfg to build from source)" >&2
+  exit 1
+fi
+
+# 3. Build from source once per Zig version.
+if [[ ! -x "$built" ]]; then
+  if [[ ! "$zig_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "zls: Zig $zig_ver is not a stable release; cannot pick a zls ref" >&2
+    [[ -x "$native" ]] && exec "$native" "$@"
+    exit 1
+  fi
+
+  mm=${zig_ver%.*}                      # 0.17.1 -> 0.17
+  ref=""
+  if git ls-remote --exit-code --heads https://github.com/zigtools/zls "$mm.x" >/dev/null 2>&1; then
+    ref="$mm.x"
+  elif git ls-remote --exit-code --tags https://github.com/zigtools/zls "refs/tags/$zig_ver" >/dev/null 2>&1; then
+    ref="$zig_ver"
+  else
+    ref="$mm.0"
+  fi
+
+  echo "zls: building $ref from source with Zig $zig_ver (first run, a few minutes)..." >&2
+  src="$cache_root/src-$ref"
+  prefix="$cache_root/$zig_ver"
+  if [[ ! -d "$src/.git" ]]; then
+    git clone --depth 1 --branch "$ref" https://github.com/zigtools/zls "$src"
+  else
+    git -C "$src" fetch --depth 1 origin "$ref"
+    git -C "$src" checkout -q FETCH_HEAD
+  fi
+  ( cd "$src" && "$zig_bin" build -Doptimize=ReleaseFast \
+      -Dversion-string="$zig_ver" --prefix "$prefix" )
+
+  if [[ ! -x "$built" ]]; then
+    echo "zls: build of $ref finished but no zls binary was produced at $built" >&2
+    exit 1
+  fi
+fi
+
+exec "$built" "$@"
