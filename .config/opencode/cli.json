@@ -21,7 +21,9 @@
     "sidebar": "hide",
     "scrollbar": false,
     "thinking": "hide",
-    "tabs": false
+    "tabs": false,
+    "verbosity": "medium",
+    "image_preview": true
   },
   "animations": true,
   "debug": {
