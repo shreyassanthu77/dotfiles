@@ -1,6 +1,10 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "autoupdate": false,
+  "model": "opencode-go/deepseek-v4.1-flash#high",
+  "experimental": {
+    "home_memory": true
+  },
   "permission": {
     "external_directory": "allow"
   },
