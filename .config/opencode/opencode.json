@@ -1,20 +1,15 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "autoupdate": false,
-  "plugin": ["@plannotator/opencode@latest"],
   "permission": {
     "external_directory": "allow"
   },
-  "providers": {
-  },
+  "providers": {},
   "mcp": {
     "servers": {
       "browse": {
         "type": "local",
-        "command": [
-          "/home/shreyas/.local/bin/browse",
-          "mcp"
-        ],
+        "command": ["/home/shreyas/.local/bin/browse", "mcp"],
         "cwd": "/home/shreyas",
         "pool": true,
         "environment": {
