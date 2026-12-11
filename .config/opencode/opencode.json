@@ -4,7 +4,15 @@
   "permission": {
     "external_directory": "allow"
   },
-  "providers": {},
+  "providers": {
+    "google-vertex": {
+      "settings": {
+        "project": "{file:~/.config/opencode/private/gcp-project}",
+        "location": "global",
+        "baseURL": "https://aiplatform.googleapis.com/v1beta1/projects/{file:~/.config/opencode/private/gcp-project}/locations/global/publishers/google"
+      }
+    }
+  },
   "mcp": {
     "servers": {
       "browse": {
